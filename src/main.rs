@@ -133,19 +133,21 @@ fn seed_config_blocklists(state: &AppState, seeds: &[SeedBlocklist]) {
         let id = unique_seed_id(&seed.name, index, &mut used);
         let list = Blocklist {
             id: id.clone(),
+            key: 0,
             name: seed.name.clone(),
             url: seed.url.clone(),
             format,
             enabled: seed.enabled,
             last_fetched: None,
             entry_count: None,
+            loaded_entries: 0,
             refresh_interval: None,
             next_refresh_at: None,
             etag: None,
             last_modified: None,
         };
-        state.upsert_blocklist(&list, Arc::new(Default::default()));
-        info!(list = %seed.name, %id, enabled = seed.enabled, "pre-seeded blocklist");
+        let key = state.add_blocklist(list, Arc::new(Default::default()));
+        info!(list = %seed.name, %id, key, enabled = seed.enabled, "pre-seeded blocklist");
     }
 }
 

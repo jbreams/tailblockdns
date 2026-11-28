@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::time::Duration;
 
 use jiff::{SignedDuration, Timestamp};
@@ -7,7 +6,7 @@ use snafu::prelude::*;
 use trie_rs::map::{Trie, TrieBuilder};
 use trie_rs::try_collect::Collect;
 
-use crate::model::{Blocklist, ListFormat};
+use crate::model::{Blocklist, ListFormat, ListId};
 
 type Result<T, E = snafu::Whatever> = std::result::Result<T, E>;
 
@@ -52,17 +51,17 @@ impl ParsedEntry {
 
 /// Parsed `domain -> policy` map for a single blocklist.
 pub type ParsedList = HashMap<String, ParsedEntry>;
-/// Every parsed list keyed by blocklist id.
-pub type ParsedLists = HashMap<String, Arc<ParsedList>>;
+/// Canonical merged view: domain -> per-list rules.
+pub type DomainEntries = HashMap<String, BlocklistEntry>;
 
 #[derive(Clone, Debug)]
 struct Rule {
-    list_id: String,
+    list_key: ListId,
     exact: Option<PolicyAction>,
     wildcard: Option<PolicyAction>,
 }
 
-/// Per-domain value stored in the combined trie.
+/// Per-domain policy contributions from every loaded list.
 #[derive(Clone, Debug, Default)]
 pub struct BlocklistEntry {
     rules: Vec<Rule>,
@@ -75,7 +74,7 @@ impl BlocklistEntry {
     /// not overridden by a less-specific wildcard passthru. Within a tier a
     /// passthru wins (allow-list semantics), otherwise the action from the
     /// earliest subscribed list is used.
-    fn action(&self, subscribed: &[String], is_exact: bool) -> Option<PolicyAction> {
+    fn action(&self, subscribed: &[ListId], is_exact: bool) -> Option<PolicyAction> {
         if is_exact && let Some(action) = self.select(subscribed, |r| r.exact) {
             return Some(action);
         }
@@ -84,12 +83,12 @@ impl BlocklistEntry {
 
     fn select(
         &self,
-        subscribed: &[String],
+        subscribed: &[ListId],
         pick: impl Fn(&Rule) -> Option<PolicyAction>,
     ) -> Option<PolicyAction> {
         let mut chosen: Option<(usize, PolicyAction)> = None;
         for rule in &self.rules {
-            let Some(pos) = subscribed.iter().position(|id| id == &rule.list_id) else {
+            let Some(pos) = subscribed.iter().position(|key| *key == rule.list_key) else {
                 continue;
             };
             let Some(action) = pick(rule) else {
@@ -107,7 +106,36 @@ impl BlocklistEntry {
     }
 }
 
-/// An immutable trie of every domain referenced by every loaded blocklist.
+/// Merge one parsed list into the canonical domain map.
+pub fn merge_list(entries: &mut DomainEntries, list_key: ListId, parsed: &ParsedList) {
+    for (domain, parsed) in parsed {
+        if domain.is_empty() || parsed.is_empty() {
+            continue;
+        }
+        let entry = entries.entry(domain.clone()).or_default();
+        match entry.rules.iter_mut().find(|rule| rule.list_key == list_key) {
+            Some(existing) => {
+                existing.exact = parsed.exact;
+                existing.wildcard = parsed.wildcard;
+            }
+            None => entry.rules.push(Rule {
+                list_key,
+                exact: parsed.exact,
+                wildcard: parsed.wildcard,
+            }),
+        }
+    }
+}
+
+/// Remove all rules contributed by one list, dropping domains left empty.
+pub fn remove_list(entries: &mut DomainEntries, list_key: ListId) {
+    entries.retain(|_, entry| {
+        entry.rules.retain(|rule| rule.list_key != list_key);
+        !entry.rules.is_empty()
+    });
+}
+
+/// An immutable trie of every domain in the merged map.
 ///
 /// Keys are the domain's reversed labels as raw bytes (e.g. `example.com` is
 /// stored as `moc.elpmaxe`), so a blocked domain is a byte-prefix of any of its
@@ -131,32 +159,14 @@ impl Default for BlocklistsTrie {
 }
 
 impl BlocklistsTrie {
-    /// Build a combined trie from the parsed per-list entries.
-    pub fn build(lists: &ParsedLists) -> Self {
-        let mut merged: HashMap<String, BlocklistEntry> = HashMap::new();
-        for (list_id, entries) in lists {
-            for (domain, parsed) in entries.iter() {
-                if domain.is_empty() || parsed.is_empty() {
-                    continue;
-                }
-                let entry = merged.entry(domain.clone()).or_default();
-                match entry.rules.iter_mut().find(|r| &r.list_id == list_id) {
-                    Some(existing) => {
-                        existing.exact = parsed.exact;
-                        existing.wildcard = parsed.wildcard;
-                    }
-                    None => entry.rules.push(Rule {
-                        list_id: list_id.clone(),
-                        exact: parsed.exact,
-                        wildcard: parsed.wildcard,
-                    }),
-                }
-            }
-        }
-
+    /// Build the trie from the already-merged domain map.
+    pub fn build(entries: &DomainEntries) -> Self {
         let mut builder: TrieBuilder<u8, BlocklistEntry> = TrieBuilder::new();
         let mut num_entries = 0usize;
-        for (domain, entry) in &merged {
+        for (domain, entry) in entries {
+            if domain.is_empty() || entry.rules.is_empty() {
+                continue;
+            }
             let rev: String = domain.chars().rev().collect();
             builder.push(rev.as_str(), entry.clone());
             num_entries += 1;
@@ -172,7 +182,7 @@ impl BlocklistsTrie {
     /// An exact match is preferred over a wildcard ancestor match. To prevent
     /// cross-label false positives (`badexample.com` vs `example.com`), an
     /// ancestor match must end on a label boundary.
-    pub fn match_action(&self, fqdn: &str, subscribed: &[String]) -> Option<PolicyAction> {
+    pub fn match_action(&self, fqdn: &str, subscribed: &[ListId]) -> Option<PolicyAction> {
         let fqdn = fqdn.trim_end_matches('.').to_ascii_lowercase();
         if fqdn.is_empty() {
             return None;
@@ -538,17 +548,17 @@ mod tests {
         ParsedEntry { exact, wildcard }
     }
 
-    fn lists_of(pairs: &[(&str, Vec<(&str, ParsedEntry)>)]) -> ParsedLists {
-        pairs
-            .iter()
-            .map(|(id, entries)| {
-                let map: ParsedList = entries.iter().map(|(d, e)| (d.to_string(), *e)).collect();
-                (id.to_string(), Arc::new(map))
-            })
-            .collect()
+    fn lists_of(pairs: &[(ListId, Vec<(&str, ParsedEntry)>)]) -> DomainEntries {
+        let mut entries = DomainEntries::new();
+        for (id, items) in pairs {
+            let parsed: ParsedList =
+                items.iter().map(|(d, e)| (d.to_string(), *e)).collect();
+            merge_list(&mut entries, *id, &parsed);
+        }
+        entries
     }
 
-    fn single(id: &str, entries: &[(&str, ParsedEntry)]) -> ParsedLists {
+    fn single(id: ListId, entries: &[(&str, ParsedEntry)]) -> DomainEntries {
         lists_of(&[(id, entries.to_vec())])
     }
 
@@ -558,9 +568,9 @@ mod tests {
 
     #[test]
     fn exact_domain_only() {
-        let lists = single("a", &[("ads.example.com", pe(nx(), None))]);
+        let lists = single(1, &[("ads.example.com", pe(nx(), None))]);
         let trie = BlocklistsTrie::build(&lists);
-        let sub = vec!["a".to_string()];
+        let sub = vec![1];
         assert_eq!(trie.match_action("ads.example.com", &sub), nx());
         assert_eq!(trie.match_action("sub.ads.example.com", &sub), None);
         assert_eq!(trie.match_action("example.com", &sub), None);
@@ -568,9 +578,9 @@ mod tests {
 
     #[test]
     fn wildcard_matches_subdomains() {
-        let lists = single("a", &[("tracker.io", pe(None, nx()))]);
+        let lists = single(1, &[("tracker.io", pe(None, nx()))]);
         let trie = BlocklistsTrie::build(&lists);
-        let sub = vec!["a".to_string()];
+        let sub = vec![1];
         assert_eq!(trie.match_action("tracker.io", &sub), nx());
         assert_eq!(trie.match_action("a.tracker.io", &sub), nx());
         assert_eq!(trie.match_action("a.b.tracker.io", &sub), nx());
@@ -583,12 +593,12 @@ mod tests {
     #[test]
     fn subscription_intersection() {
         let lists = lists_of(&[
-            ("a", vec![("ads.example.com", pe(nx(), None))]),
-            ("b", vec![("tracker.io", pe(None, nx()))]),
+            (1, vec![("ads.example.com", pe(nx(), None))]),
+            (2, vec![("tracker.io", pe(None, nx()))]),
         ]);
         let trie = BlocklistsTrie::build(&lists);
-        let only_a = vec!["a".to_string()];
-        let both = vec!["a".to_string(), "b".to_string()];
+        let only_a = vec![1];
+        let both = vec![1, 2];
         assert_eq!(trie.match_action("ads.example.com", &only_a), nx());
         assert_eq!(trie.match_action("tracker.io", &only_a), None);
         assert_eq!(trie.match_action("ads.example.com", &both), nx());
@@ -599,16 +609,16 @@ mod tests {
     #[test]
     fn domain_in_multiple_lists_merged() {
         let lists = lists_of(&[
-            ("a", vec![("ads.example.com", pe(nx(), None))]),
-            ("b", vec![("ads.example.com", pe(None, nx()))]),
+            (1, vec![("ads.example.com", pe(nx(), None))]),
+            (2, vec![("ads.example.com", pe(None, nx()))]),
         ]);
         let trie = BlocklistsTrie::build(&lists);
         assert_eq!(
-            trie.match_action("ads.example.com", &["b".to_string()]),
+            trie.match_action("ads.example.com", &[2]),
             nx()
         );
         assert_eq!(
-            trie.match_action("sub.ads.example.com", &["b".to_string()]),
+            trie.match_action("sub.ads.example.com", &[2]),
             nx()
         );
         assert_eq!(trie.len(), 1);
@@ -617,14 +627,14 @@ mod tests {
     #[test]
     fn passthru_overrides_block_at_same_specificity() {
         let lists = lists_of(&[
-            ("block", vec![("ads.example.com", pe(nx(), nx()))]),
+            (1, vec![("ads.example.com", pe(nx(), nx()))]),
             (
-                "allow",
+                2,
                 vec![("ads.example.com", pe(Some(PolicyAction::Passthru), None))],
             ),
         ]);
         let trie = BlocklistsTrie::build(&lists);
-        let both = vec!["block".to_string(), "allow".to_string()];
+        let both = vec![1, 2];
         assert_eq!(
             trie.match_action("ads.example.com", &both),
             Some(PolicyAction::Passthru)
@@ -639,14 +649,14 @@ mod tests {
     #[test]
     fn exact_block_not_overridden_by_wildcard_passthru() {
         let lists = lists_of(&[
-            ("block", vec![("ads.example.com", pe(nx(), None))]),
+            (1, vec![("ads.example.com", pe(nx(), None))]),
             (
-                "allow",
+                2,
                 vec![("ads.example.com", pe(None, Some(PolicyAction::Passthru)))],
             ),
         ]);
         let trie = BlocklistsTrie::build(&lists);
-        let both = vec!["block".to_string(), "allow".to_string()];
+        let both = vec![1, 2];
         assert_eq!(
             trie.match_action("ads.example.com", &both),
             Some(PolicyAction::NxDomain)
@@ -659,17 +669,17 @@ mod tests {
 
     #[test]
     fn case_and_trailing_dot_normalized() {
-        let lists = single("a", &[("example.com", pe(nx(), None))]);
+        let lists = single(1, &[("example.com", pe(nx(), None))]);
         let trie = BlocklistsTrie::build(&lists);
-        assert_eq!(trie.match_action("example.com", &["a".to_string()]), nx());
-        assert_eq!(trie.match_action("ExAmPlE.COM.", &["a".to_string()]), nx());
+        assert_eq!(trie.match_action("example.com", &[1]), nx());
+        assert_eq!(trie.match_action("ExAmPlE.COM.", &[1]), nx());
     }
 
     #[test]
     fn invalid_entries_ignored() {
         let (_, count) = parse_list("\n   \n1.2.3.4\nlocalhost\n", ListFormat::Domains);
         assert_eq!(count, 0);
-        let trie = BlocklistsTrie::build(&single("a", &[("", pe(nx(), None))]));
+        let trie = BlocklistsTrie::build(&single(1, &[("", pe(nx(), None))]));
         assert_eq!(trie.len(), 0);
     }
 
@@ -773,6 +783,32 @@ v4.example A 192.0.2.1
         assert_eq!(entries["tracker.io"], pe(None, nx()));
         assert_eq!(parse_format("AdBlock"), Some(ListFormat::Adblock));
         assert_eq!(parse_format("bogus"), None);
+    }
+
+    #[test]
+    fn remove_list_drops_its_rules() {
+        let mut entries = DomainEntries::new();
+        let a: ParsedList = [("a.example".to_string(), pe(nx(), None))]
+            .into_iter()
+            .collect();
+        let b: ParsedList = [("a.example".to_string(), pe(None, nx()))]
+            .into_iter()
+            .collect();
+        merge_list(&mut entries, 1, &a);
+        merge_list(&mut entries, 2, &b);
+        assert_eq!(entries.len(), 1);
+
+        let trie = BlocklistsTrie::build(&entries);
+        assert_eq!(trie.match_action("a.example", &[1, 2]), nx());
+
+        remove_list(&mut entries, 1);
+        let trie = BlocklistsTrie::build(&entries);
+        assert_eq!(trie.match_action("a.example", &[1]), None);
+        assert_eq!(trie.match_action("a.example", &[2]), nx());
+        assert_eq!(trie.match_action("sub.a.example", &[2]), nx());
+
+        remove_list(&mut entries, 2);
+        assert!(entries.is_empty());
     }
 
     #[test]

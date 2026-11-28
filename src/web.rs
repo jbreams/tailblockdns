@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
 
@@ -14,7 +15,7 @@ use snafu::prelude::*;
 use tracing::error;
 
 use crate::blocklist::{self, FetchOutcome};
-use crate::model::{BlockMode, Blocklist, ClientPolicy, ListFormat};
+use crate::model::{BlockMode, Blocklist, ClientPolicy, ListFormat, ListId};
 use crate::state::AppState;
 
 const INDEX_HTML: &str = include_str!("../ui/index.html");
@@ -122,7 +123,19 @@ async fn api_peers(State(web): State<WebState>) -> Result<impl IntoResponse, (St
     let state = &web.state;
     let peers = state.peers.read().await;
     let policies = state.policies.read().unwrap();
+    let list_state = state.lists_state.load();
+    let external: HashMap<ListId, &str> = list_state
+        .lists
+        .iter()
+        .map(|list| (list.key, list.id.as_str()))
+        .collect();
+    let to_ids = |keys: &[ListId]| -> Vec<String> {
+        keys.iter()
+            .filter_map(|key| external.get(key).map(|id| id.to_string()))
+            .collect()
+    };
     let default_lists = AppState::default_policy_lists(&policies);
+    let default_ids = to_ids(default_lists);
 
     let mut peers_json: Vec<serde_json::Value> = Vec::new();
     for info in peers.peers() {
@@ -131,8 +144,8 @@ async fn api_peers(State(web): State<WebState>) -> Result<impl IntoResponse, (St
             .iter()
             .find_map(|ip| policies.iter().find(|p| p.client_ip == Some(*ip)));
         let list_ids = explicit
-            .map(|p| p.blocklist_ids.clone())
-            .unwrap_or_else(|| default_lists.clone());
+            .map(|p| to_ids(&p.blocklist_ids))
+            .unwrap_or_else(|| default_ids.clone());
         peers_json.push(serde_json::json!({
             "ips": info.addrs.iter().map(ToString::to_string).collect::<Vec<_>>(),
             "hostname": info.hostname,
@@ -144,7 +157,7 @@ async fn api_peers(State(web): State<WebState>) -> Result<impl IntoResponse, (St
         }));
     }
     let body = serde_json::json!({
-        "default_list_ids": default_lists,
+        "default_list_ids": default_ids,
         "peers": peers_json,
     });
     Ok((StatusCode::OK, axum::Json(body)))
@@ -162,7 +175,11 @@ async fn api_default_policy(
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
     let state = &web.state;
     let policies = state.policies.read().unwrap();
-    let ids = AppState::default_policy_lists(&policies);
+    let list_state = state.lists_state.load();
+    let ids: Vec<String> = AppState::default_policy_lists(&policies)
+        .iter()
+        .filter_map(|key| list_state.id_for_key(*key).map(str::to_string))
+        .collect();
     Ok((
         StatusCode::OK,
         axum::Json(serde_json::json!({ "blocklist_ids": ids })),
@@ -174,10 +191,10 @@ async fn api_set_default_policy(
     axum::extract::Json(body): axum::extract::Json<PolicyBody>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
     let state = &web.state;
-    validate_list_ids(state, &body.blocklist_ids).await?;
+    let blocklist_ids = resolve_list_ids(state, &body.blocklist_ids)?;
     let policy = ClientPolicy {
         client_ip: None,
-        blocklist_ids: body.blocklist_ids,
+        blocklist_ids,
     };
     state.upsert_policy(&policy);
     Ok((
@@ -192,10 +209,10 @@ async fn api_set_policy(
     axum::extract::Json(body): axum::extract::Json<PolicyBody>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
     let state = &web.state;
-    validate_list_ids(state, &body.blocklist_ids).await?;
+    let blocklist_ids = resolve_list_ids(state, &body.blocklist_ids)?;
     let policy = ClientPolicy {
         client_ip: Some(ip),
-        blocklist_ids: body.blocklist_ids,
+        blocklist_ids,
     };
     state.upsert_policy(&policy);
     Ok((
@@ -216,18 +233,24 @@ async fn api_delete_policy(
     ))
 }
 
-async fn validate_list_ids(state: &AppState, ids: &[String]) -> Result<(), (StatusCode, String)> {
+fn resolve_list_ids(
+    state: &AppState,
+    ids: &[String],
+) -> Result<Vec<ListId>, (StatusCode, String)> {
     let list_state = state.lists_state.load();
-
+    let mut out = Vec::with_capacity(ids.len());
     for id in ids {
-        if !list_state.lists.iter().any(|l| &l.id == id) {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                format!("unknown blocklist id: {id}"),
-            ));
+        match list_state.key_for_id(id) {
+            Some(key) => out.push(key),
+            None => {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    format!("unknown blocklist id: {id}"),
+                ));
+            }
         }
     }
-    Ok(())
+    Ok(out)
 }
 
 // ---------- blocklists ----------
@@ -262,7 +285,6 @@ async fn api_list_blocklists(
     let list_state = web.state.lists_state.load();
     let mut out: Vec<serde_json::Value> = Vec::new();
     for l in list_state.lists.iter() {
-        let loaded = list_state.loaded_entries(&l.id);
         out.push(serde_json::json!({
             "id": l.id,
             "name": l.name,
@@ -271,7 +293,7 @@ async fn api_list_blocklists(
             "enabled": l.enabled,
             "last_fetched": l.last_fetched,
             "entry_count": l.entry_count,
-            "loaded_entries": loaded,
+            "loaded_entries": l.loaded_entries,
         }));
     }
     Ok((StatusCode::OK, axum::Json(serde_json::Value::Array(out))))
@@ -293,17 +315,20 @@ async fn api_create_blocklist(
     let format = parse_format(body.format.as_deref())?;
     let mut list = Blocklist {
         id: uuid::Uuid::new_v4().to_string(),
+        key: 0,
         name: body.name.clone(),
         url: body.url.clone(),
         format,
         enabled: body.enabled,
         last_fetched: None,
         entry_count: None,
+        loaded_entries: 0,
         refresh_interval: None,
         next_refresh_at: None,
         etag: None,
         last_modified: None,
     };
+    let id = list.id.clone();
     if list.enabled {
         let config_interval = state.config.list_refresh_interval;
         match blocklist::fetch_list(&list.url, list.format, None, None).await {
@@ -314,26 +339,26 @@ async fn api_create_blocklist(
             }) => {
                 list.entry_count = Some(count);
                 blocklist::apply_fetch_meta(&mut list, &meta, config_interval);
-                state.upsert_blocklist(&list, Arc::new(entries));
+                state.add_blocklist(list, Arc::new(entries));
             }
             Ok(FetchOutcome::NotModified) => {
                 blocklist::reschedule(&mut list, config_interval);
-                state.upsert_blocklist(&list, Arc::new(Default::default()));
+                state.add_blocklist(list, Arc::new(Default::default()));
             }
             Err(e) => {
                 error!(list = %list.name, error = %e, "initial blocklist fetch failed");
                 list.enabled = false;
                 list.next_refresh_at = None;
-                state.upsert_blocklist(&list, Arc::new(Default::default()));
+                state.add_blocklist(list, Arc::new(Default::default()));
             }
         }
     } else {
-        state.upsert_blocklist(&list, Arc::new(Default::default()));
+        state.add_blocklist(list, Arc::new(Default::default()));
     }
 
     Ok((
         StatusCode::CREATED,
-        axum::Json(serde_json::json!({ "id": list.id })),
+        axum::Json(serde_json::json!({ "id": id })),
     ))
 }
 

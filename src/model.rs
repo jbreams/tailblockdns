@@ -4,6 +4,9 @@ use std::time::Duration;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
+/// Stable internal key for a blocklist. External (wire) IDs stay strings.
+pub type ListId = u32;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PeerInfo {
     pub hostname: String,
@@ -30,7 +33,11 @@ pub enum ListFormat {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Blocklist {
+    /// External ID used by the HTTP API and UI.
     pub id: String,
+    /// Internal numeric key used by state, policies, and the trie.
+    #[serde(default, skip)]
+    pub key: ListId,
     pub name: String,
     pub url: String,
     #[serde(default)]
@@ -38,6 +45,9 @@ pub struct Blocklist {
     pub enabled: bool,
     pub last_fetched: Option<Timestamp>,
     pub entry_count: Option<u64>,
+    /// Number of domains from this list currently loaded into the trie.
+    #[serde(default, skip)]
+    pub loaded_entries: usize,
     /// Suggested refresh interval from the list's `; Expires:`/SOA metadata.
     #[serde(default, skip)]
     pub refresh_interval: Option<Duration>,
@@ -62,5 +72,5 @@ pub enum BlockMode {
 pub struct ClientPolicy {
     /// `None` is the catch-all policy applied to any client without an explicit policy.
     pub client_ip: Option<IpAddr>,
-    pub blocklist_ids: Vec<String>,
+    pub blocklist_ids: Vec<ListId>,
 }
