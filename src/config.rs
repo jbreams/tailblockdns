@@ -235,10 +235,9 @@ enabled = false
         let cfg: AppConfig = toml::from_str("[web]\nauth_token = \"x\"\n").unwrap();
         assert_eq!(cfg.dns.port, 53);
         assert_eq!(cfg.web.bind, None);
-        let cfg: AppConfig = toml::from_str(
-            "[web]\nauth_token = \"x\"\nbind = \"127.0.0.1\"\n[dns]\nport = 5354\n",
-        )
-        .unwrap();
+        let cfg: AppConfig =
+            toml::from_str("[web]\nauth_token = \"x\"\nbind = \"127.0.0.1\"\n[dns]\nport = 5354\n")
+                .unwrap();
         assert_eq!(cfg.dns.port, 5354);
         assert_eq!(cfg.web.bind, Some("127.0.0.1".parse().unwrap()));
     }

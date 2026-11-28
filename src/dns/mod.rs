@@ -1,5 +1,4 @@
 use std::iter;
-use std::net::IpAddr;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -7,7 +6,7 @@ use hickory_server::{
     net::{DnsError, NetError, runtime::Time, xfer::Protocol},
     proto::{
         op::{Header, HeaderCounts, MessageType, Metadata, OpCode, ResponseCode},
-        rr::{Name, RData, Record, RecordType},
+        rr::{Name, RData, Record},
     },
     server::{Request, RequestHandler, ResponseHandler, ResponseInfo},
     zone_handler::MessageResponseBuilder,
@@ -18,15 +17,8 @@ use crate::blocklist::PolicyAction;
 use crate::model::BlockMode;
 use crate::state::AppState;
 
-const TSNET_TTL: u32 = 300;
-
 pub struct DnsHandler {
     pub state: Arc<AppState>,
-}
-
-enum Action {
-    Records(Vec<Record>),
-    NoData,
 }
 
 #[async_trait]
@@ -52,12 +44,7 @@ impl RequestHandler for DnsHandler {
         let fqdn = fqdn.trim_end_matches('.');
         trace!(client = %src, name = fqdn, qtype = ?qtype, protocol = ?request.protocol(), "dns query");
 
-        // 1. Tailnet MagicDNS-style names answered from the live peer map.
-        if let Some(record) = self.maybe_local(fqdn, qtype) {
-            return respond(self, request, record, response_handle).await;
-        }
-
-        // 2. Per-client blocklist / RPZ policy.
+        // 1. Per-client blocklist / RPZ policy.
         if let Some(action) = self.state.policy_action(&src, fqdn) {
             trace!(client = %src, name = fqdn, ?action, "blocklist policy action");
             match action {
@@ -100,7 +87,7 @@ impl RequestHandler for DnsHandler {
             }
         }
 
-        // 3. Recursive lookup upstream (DNS-over-HTTPS, TTL-cached).
+        // 2. Recursive lookup upstream (DNS-over-HTTPS, TTL-cached).
         let Ok(name) = fqdn_as_name(fqdn) else {
             return send_error(request, ResponseCode::FormErr, response_handle).await;
         };
@@ -136,63 +123,6 @@ impl RequestHandler for DnsHandler {
             }
             Err(_) => send_error(request, ResponseCode::ServFail, response_handle).await,
         }
-    }
-}
-
-impl DnsHandler {
-    /// Answer from the live tailnet peer map when the name is a peer's MagicDNS
-    /// name. Returns `None` to fall through to normal processing.
-    fn maybe_local(&self, fqdn: &str, qtype: RecordType) -> Option<Action> {
-        let peers = self.state.peers.try_read().ok()?;
-        let addrs = peers.addrs_for_name(fqdn)?;
-        if addrs.is_empty() {
-            return Some(Action::NoData);
-        }
-        let name = fqdn_as_name(fqdn).ok()?;
-        let records: Vec<Record> = match qtype {
-            RecordType::A => addrs
-                .iter()
-                .filter_map(|ip| match *ip {
-                    IpAddr::V4(v4) => Some(Record::from_rdata(
-                        name.clone(),
-                        TSNET_TTL,
-                        RData::A(v4.into()),
-                    )),
-                    _ => None,
-                })
-                .collect(),
-            RecordType::AAAA => addrs
-                .iter()
-                .filter_map(|ip| match *ip {
-                    IpAddr::V6(v6) => Some(Record::from_rdata(
-                        name.clone(),
-                        TSNET_TTL,
-                        RData::AAAA(v6.into()),
-                    )),
-                    _ => None,
-                })
-                .collect(),
-            _ => Vec::new(),
-        };
-        if records.is_empty() {
-            Some(Action::NoData)
-        } else {
-            Some(Action::Records(records))
-        }
-    }
-}
-
-async fn respond<R: ResponseHandler>(
-    _self: &DnsHandler,
-    request: &Request,
-    action: Action,
-    response_handle: R,
-) -> ResponseInfo {
-    match action {
-        Action::Records(records) => {
-            send_records(request, &records, &[], &[], response_handle).await
-        }
-        Action::NoData => send_records(request, &[], &[], &[], response_handle).await,
     }
 }
 
