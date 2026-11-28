@@ -17,9 +17,12 @@ services:
       # Shared with the app via the tailscale-socket volume. Using a non-default
       # name avoids the containerboot symlink-to-/tmp pitfall.
       TS_SOCKET: /var/run/tailscale/api.sock
+      # Terminate HTTPS for the node's MagicDNS name and proxy to the app.
+      TS_SERVE_CONFIG: /config/serve.json
     volumes:
       - tailscale-state:/var/lib/tailscale
       - tailscale-socket:/var/run/tailscale
+      - ./tailscale:/config:ro
     cap_add:
       - NET_ADMIN
       - NET_RAW
@@ -48,6 +51,8 @@ services:
     environment:
       # The app passes this to `tailscale --socket=...` for `status --json`.
       TS_SOCKET: /var/run/tailscale/api.sock
+      # Bind the UI on loopback; Tailscale Serve proxies to it over HTTPS.
+      TAILBLOCKDNS_WEB_BIND: 127.0.0.1
       # Management token for the web UI/API (overrides web.auth_token).
       TAILBLOCKDNS_AUTH_TOKEN: ${TAILBLOCKDNS_AUTH_TOKEN:?set TAILBLOCKDNS_AUTH_TOKEN in .env}
       RUST_LOG: ${RUST_LOG:-info,hickory_server=warn,tailblockdns=debug}

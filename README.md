@@ -52,8 +52,9 @@ cargo build --release
 ## Docker (Tailscale sidecar)
 
 `Dockerfile`, `docker-compose.yml`, and `.env.example` run the app behind a
-Tailscale sidecar that shares its network namespace, so the app binds DNS and
-the UI directly on the node's Tailscale IPs.
+Tailscale sidecar that shares its network namespace, so the app binds DNS
+directly on the node's Tailscale IPs. The UI is exposed through **Tailscale
+Serve** over HTTPS (no extra port).
 
 ```sh
 cp .env.example .env                 # set TS_AUTHKEY + TAILBLOCKDNS_AUTH_TOKEN
@@ -68,7 +69,10 @@ docker compose exec tailscale tailscale status
 # Tailscale admin -> DNS -> Custom nameservers: add this node's 100.x IP
 ```
 
-Open the UI at `http://<node-ip>:8477`.
+Open the UI at `https://tailblockdns.<your-tailnet>.ts.net` (enable
+**HTTPS Certificates** in the Tailscale admin console's DNS settings). The
+sidecar's `tailscale/serve.json` terminates TLS and proxies to the app on
+`127.0.0.1:8477`; the app is bound to loopback via `TAILBLOCKDNS_WEB_BIND`.
 
 Notes:
 
@@ -82,6 +86,9 @@ Notes:
 - Tailscale state persists in the `tailscale-state` volume, so restarts do not
   re-register the node. The compose file still expects `TS_AUTHKEY` to be set
   in `.env`.
+- To skip Serve and expose the UI directly, drop `TS_SERVE_CONFIG` and the
+  `./tailscale` mount from the sidecar, and remove `TAILBLOCKDNS_WEB_BIND` so
+  the app binds the node's Tailscale IP (UI at `http://<node-ip>:8477`).
 - Rebuild after code changes with `docker compose up -d --build`.
 
 ## Configure
@@ -95,7 +102,8 @@ Key settings:
 
 | key | default | meaning |
 | --- | --- | --- |
-| `web.port` | `8477` | web UI port (bound to the node's Tailscale IP) |
+| `web.port` | `8477` | web UI port |
+| `web.bind` | – | UI bind IP; defaults to the node's first Tailscale IPv4 (or loopback). Set `127.0.0.1` behind Tailscale Serve, or via `TAILBLOCKDNS_WEB_BIND` |
 | `web.auth_token` | – | token required for every API call; can be set here or via `TAILBLOCKDNS_AUTH_TOKEN` (env wins) |
 | `dns.addrs` | `[]` | DNS listen addrs; empty binds this node's Tailscale IPs. Entries: `host:port`, `ip:port`, or bare host/IP (uses `dns.port`) |
 | `dns.port` | `53` | DNS port for auto-discovered addresses and entries without a port |

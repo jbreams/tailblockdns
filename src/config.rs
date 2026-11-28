@@ -1,3 +1,4 @@
+use std::net::IpAddr;
 use std::time::Duration;
 
 use serde::{Deserialize, Deserializer};
@@ -9,6 +10,8 @@ type Result<T, E = snafu::Whatever> = std::result::Result<T, E>;
 
 /// Environment variable that overrides `web.auth_token`.
 pub const AUTH_TOKEN_ENV: &str = "TAILBLOCKDNS_AUTH_TOKEN";
+/// Environment variable that overrides `web.bind`.
+pub const WEB_BIND_ENV: &str = "TAILBLOCKDNS_WEB_BIND";
 
 fn default_refresh() -> Duration {
     Duration::from_secs(86_400)
@@ -38,6 +41,11 @@ fn default_dns_port() -> u16 {
 pub struct WebConfig {
     #[serde(default = "default_port")]
     pub port: u16,
+    /// Address to bind the web UI to. Defaults to the first Tailscale IPv4, or
+    /// loopback when none is available. Set `127.0.0.1` when fronted by
+    /// Tailscale Serve.
+    #[serde(default)]
+    pub bind: Option<IpAddr>,
     pub auth_token: String,
 }
 
@@ -45,6 +53,7 @@ impl Default for WebConfig {
     fn default() -> Self {
         Self {
             port: default_port(),
+            bind: None,
             auth_token: String::new(),
         }
     }
@@ -135,6 +144,14 @@ impl AppConfig {
         if let Some(token) = auth_token_from_env() {
             cfg.web.auth_token = token;
         }
+        if let Ok(bind) = std::env::var(WEB_BIND_ENV)
+            && !bind.is_empty()
+        {
+            cfg.web.bind = Some(
+                bind.parse::<IpAddr>()
+                    .with_whatever_context(|_| format!("invalid IP in {WEB_BIND_ENV}"))?,
+            );
+        }
         if cfg.web.auth_token.is_empty() {
             whatever!(
                 "web.auth_token must be set in the config file or via the {AUTH_TOKEN_ENV} \
@@ -217,8 +234,12 @@ enabled = false
     fn dns_port_defaults_and_parses() {
         let cfg: AppConfig = toml::from_str("[web]\nauth_token = \"x\"\n").unwrap();
         assert_eq!(cfg.dns.port, 53);
-        let cfg: AppConfig =
-            toml::from_str("[web]\nauth_token = \"x\"\n[dns]\nport = 5354\n").unwrap();
+        assert_eq!(cfg.web.bind, None);
+        let cfg: AppConfig = toml::from_str(
+            "[web]\nauth_token = \"x\"\nbind = \"127.0.0.1\"\n[dns]\nport = 5354\n",
+        )
+        .unwrap();
         assert_eq!(cfg.dns.port, 5354);
+        assert_eq!(cfg.web.bind, Some("127.0.0.1".parse().unwrap()));
     }
 }

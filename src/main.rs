@@ -300,6 +300,9 @@ async fn resolve_web_addr(
     peers: &SharedPeers,
 ) -> SocketAddr {
     let port = config.web.port;
+    if let Some(bind) = config.web.bind {
+        return SocketAddr::new(bind, port);
+    }
     let first_v4 = peers
         .read()
         .await

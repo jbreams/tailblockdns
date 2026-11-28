@@ -8,6 +8,10 @@ list_refresh_interval_secs = 86400
 
 [web]
 port = 8477
+# Bind address for the UI. Empty uses the node's first Tailscale IPv4 (or
+# loopback when unavailable). Set to 127.0.0.1 when fronted by Tailscale Serve
+# (the Docker setup does this via TAILBLOCKDNS_WEB_BIND).
+# bind = "127.0.0.1"
 # Management token for the UI/API. Can be left empty and supplied with the
 # TAILBLOCKDNS_AUTH_TOKEN environment variable instead (recommended for Docker).
 auth_token = ""
