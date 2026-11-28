@@ -1,0 +1,115 @@
+# tailblockdns configuration
+#
+# The web ui listens only on the tailnet (or loopback when no tailnet IP is
+# found) and requires `web.auth_token` for every API call.
+
+# How often (seconds) to re-fetch enabled blocklists from their URLs.
+list_refresh_interval_secs = 86400
+
+[web]
+port = 8477
+# Management token for the UI/API. Can be left empty and supplied with the
+# TAILBLOCKDNS_AUTH_TOKEN environment variable instead (recommended for Docker).
+auth_token = ""
+
+[dns]
+# Listener addresses. An empty list binds this node's Tailscale IPs — required
+# for the Docker sidecar setup. Entries may include a port
+# (`["localhost:5353"]`, `["100.101.102.103:53"]`) or a bare host/IP, which uses
+# `port` below.
+addrs = []
+
+# DNS port used for auto-discovered addresses and entries without a port.
+port = 5354
+
+# Upstream resolver: "cloudflare" or "quad9". Queries are sent over DoH.
+upstream = "quad9"
+
+# Timeout for upstream lookups, in seconds.
+timeout_secs = 5
+
+# What to return for blocked names: "NXDomain" (default) or "Sinkhole".
+block_mode = "NXDomain"
+
+# Blocklists seeded into the in-memory state on every startup.
+#
+# `format` is one of "auto" (default), "hosts", "domains", "rpz", or "adblock".
+# `enabled` defaults to true. Note: seeding a list does not block anything by
+# itself — assign lists to clients (or the catch-all policy) in the web UI.
+#
+# Skipped from the suggested set: urlhaus (now requires an auth key) and the
+# Mullvad custom file (local file, no URL).
+
+[[blocklists]]
+name = "firebog-easylist-privacy"
+url = "https://v.firebog.net/hosts/Easyprivacy.txt"
+
+[[blocklists]]
+name = "hagezi-tracker-amazon"
+url = "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/wildcard/native.amazon.txt"
+
+[[blocklists]]
+name = "hagezi-tracker-apple"
+url = "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/wildcard/native.apple.txt"
+
+[[blocklists]]
+name = "hagezi-tracker-huawei"
+url = "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/wildcard/native.huawei.txt"
+
+[[blocklists]]
+name = "hagezi-tracker-windows"
+url = "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/wildcard/native.winoffice.txt"
+
+[[blocklists]]
+name = "hagezi-tracker-tiktok-aggressive"
+url = "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/wildcard/native.tiktok.extended.txt"
+
+[[blocklists]]
+name = "hagezi-tracker-webos"
+url = "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/wildcard/native.lgwebos.txt"
+
+[[blocklists]]
+name = "hagezi-tracker-vivo"
+url = "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/wildcard/native.vivo.txt"
+
+[[blocklists]]
+name = "hagezi-tracker-oppo"
+url = "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/wildcard/native.oppo-realme.txt"
+
+[[blocklists]]
+name = "hagezi-tracker-xiaomi"
+url = "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/wildcard/native.xiaomi.txt"
+
+[[blocklists]]
+name = "oisd-small"
+url = "https://small.oisd.nl/rpz"
+format = "rpz"
+
+[[blocklists]]
+name = "frellwits-swedish-hosts-file"
+url = "https://raw.githubusercontent.com/lassekongo83/Frellwits-filter-lists/master/Frellwits-Swedish-Hosts-File.txt"
+format = "hosts"
+
+[[blocklists]]
+name = "AdguardDNS"
+url = "https://v.firebog.net/hosts/AdguardDNS.txt"
+
+[[blocklists]]
+name = "hagezi-popupads-onlydomains"
+url = "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/wildcard/popupads.txt"
+
+[[blocklists]]
+name = "adguard-filters-mobile"
+url = "https://adguardteam.github.io/AdguardFilters/MobileFilter/sections/adservers.txt"
+format = "adblock"
+
+[[blocklists]]
+name = "hagezi-fake-sites"
+url = "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/rpz/fake.txt"
+format = "rpz"
+
+[[blocklists]]
+name = "hagezi-threat-intelligence-mini"
+url = "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/rpz/tif.mini.txt"
+format = "rpz"
+

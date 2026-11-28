@@ -1,0 +1,7 @@
+target/
+.git/
+.gitignore
+.env
+config.toml
+data/
+*.md

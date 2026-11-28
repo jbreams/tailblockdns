@@ -1,0 +1,270 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>tailblockdns</title>
+<style>
+  :root { color-scheme: light dark; --border:#8884; }
+  * { box-sizing: border-box; }
+  body { font-family: ui-sans-serif, system-ui, sans-serif; margin: 0; background: var(--bg,#111218); color: var(--fg,#e6e6e6); }
+  header { padding: 1rem 1.5rem; border-bottom:1px solid var(--border); display:flex; align-items:baseline; gap:1rem; }
+  header h1 { margin:0; font-size:1.1rem; }
+  header small { color:#888; }
+  main { max-width: 1000px; margin: 0 auto; padding: 1.5rem; }
+  section { margin-bottom: 2rem; }
+  h2 { font-size:1rem; text-transform:uppercase; letter-spacing:.05em; color:#aaa; }
+  table { width:100%; border-collapse: collapse; font-size:.85rem; }
+  th, td { text-align:left; padding:.4rem .5rem; border-bottom:1px solid var(--border); vertical-align:top; }
+  th { color:#999; font-weight:600; }
+  label { display:flex; gap:.3rem; align-items:center; }
+  form { display:flex; gap:.5rem; flex-wrap:wrap; margin:.5rem 0 1rem; }
+  input, select, button { padding:.35rem .6rem; font-size:.85rem; border-radius:6px; border:1px solid var(--border); background:#0003; color:inherit; }
+  button { cursor:pointer; }
+  button.primary { background:#3b82f6; border-color:#3b82f6; color:#fff; }
+  button.danger { background:#b91c1c55; border-color:#b91c1c; }
+  .muted { color:#777; font-size:.8rem; }
+  .tag { display:inline-block; font-size:.7rem; padding:.1rem .45rem; border-radius:99px; border:1px solid var(--border); margin-right:.3rem; }
+  .online { color:#22c55e; } .offline { color:#f87171; }
+  .toast { position:fixed; bottom:1rem; right:1rem; background:#15803d; color:#fff; padding:.6rem 1rem; border-radius:8px; display:none; }
+  .toast.error { background:#b91c1c; }
+  dialog::backdrop { background:#000a; }
+  #login input { min-width:30ch; }
+</style>
+</head>
+<body>
+<header>
+  <h1>tailblockdns</h1>
+  <small id="meta"></small>
+</header>
+<main>
+  <section>
+    <h2>Blocklists</h2>
+    <form id="list-form">
+      <input name="name" placeholder="name" required>
+      <input name="url" placeholder="https://..." required size="40">
+      <select name="format">
+        <option value="auto">auto-detect</option>
+        <option value="hosts">hosts</option>
+        <option value="domains">domains</option>
+        <option value="rpz">rpz</option>
+        <option value="adblock">adblock</option>
+      </select>
+      <button type="submit" class="primary">Add</button>
+    </form>
+    <table>
+      <thead><tr><th>name</th><th>url</th><th>format</th><th>entries</th><th>on</th><th></th></tr></thead>
+      <tbody id="list-rows"></tbody>
+    </table>
+  </section>
+
+  <section>
+    <h2>Per-client block policy</h2>
+    <p class="muted">The <em>default</em> is applied to clients that have no explicit policy.</p>
+    <table>
+      <thead><tr><th>client</th><th>os</th><th>user</th><th>blocklists</th><th></th></tr></thead>
+      <tbody id="peer-rows"></tbody>
+    </table>
+  </section>
+
+  <section>
+    <h2>Settings</h2>
+    <label>Block action
+      <select id="block-mode">
+        <option value="NXDomain">NXDOMAIN</option>
+        <option value="Sinkhole">Sinkhole 0.0.0.0</option>
+      </select>
+    </label>
+    <button id="save-mode">Save</button>
+  </section>
+</main>
+
+<div id="toast" class="toast"></div>
+
+<dialog id="login">
+  <form method="dialog" id="login-form">
+    <p>Enter the management token:</p>
+    <input type="password" id="token" autofocus>
+    <menu><button value="ok" class="primary">Unlock</button></menu>
+  </form>
+</dialog>
+
+<script>
+let TOKEN = localStorage.getItem("tbd_token") || "";
+let blocklists = [];   // [{id,name,url,format,entry_count,loaded_entries,enabled}]
+let mode = "NXDomain";
+let peersData = [];
+
+async function api(path, opts={}) {
+  const headers = Object.assign({}, opts.headers || {}, TOKEN ? { Authorization: "Bearer " + TOKEN } : {});
+  if (opts.body !== undefined && !(opts.body instanceof FormData)) headers["Content-Type"] = "application/json";
+  const res = await fetch(path, Object.assign({}, opts, { headers, body: opts.body !== undefined && !(opts.body instanceof FormData) ? JSON.stringify(opts.body) : opts.body }));
+  if (res.status === 401) { showLogin(); throw new Error("unauthorized"); }
+  if (!res.ok) { const t = await res.text(); throw new Error(t || res.statusText); }
+  const ct = res.headers.get("content-type") || "";
+  return ct.includes("json") ? res.json() : res.text();
+}
+
+function showLogin() {
+  const d = document.getElementById("login");
+  d.showModal();
+  document.getElementById("login").querySelector("input").focus();
+}
+document.getElementById("login-form").addEventListener("submit", () => {
+  TOKEN = document.getElementById("token").value.trim();
+  localStorage.setItem("tbd_token", TOKEN);
+  refreshAll();
+});
+if (!TOKEN) showLogin();
+
+function toast(msg, isError=false) {
+  const t = document.getElementById("toast");
+  t.textContent = msg; t.className = "toast" + (isError ? " error" : "");
+  t.style.display = "block";
+  setTimeout(() => t.style.display = "none", 3000);
+}
+
+async function refreshBootstrap() {
+  try {
+    const b = await api("/api/bootstrap");
+    mode = b.block_mode;
+    document.getElementById("meta").textContent =
+      `${b.tailnet || ""} · magic ${b.magic_suffix || "?"} · upstream ${b.upstream}`;
+    document.getElementById("block-mode").value = mode;
+  } catch (e) { /* 401 handled */ }
+}
+
+async function refreshBlocklists() {
+  blocklists = await api("/api/blocklists");
+  const rows = document.getElementById("list-rows");
+  rows.innerHTML = "";
+  for (const l of blocklists) {
+    const tr = document.createElement("tr");
+    tr.innerHTML = `
+      <td><span contenteditable id="name-${l.id}">${esc(l.name)}</span></td>
+      <td class="muted">${esc(l.url)}</td>
+      <td>${esc(l.format)}</td>
+      <td>${l.entry_count ?? "–"} <span class="muted">(loaded ${l.loaded_entries ?? 0})</span></td>
+      <td><label><input type="checkbox" data-id="${l.id}" data-toggle ${l.enabled ? "checked" : ""}></label></td>
+      <td>
+        <button data-act="refresh" data-id="${l.id}">refresh</button>
+        <button data-act="del" data-id="${l.id}" class="danger">delete</button>
+      </td>`;
+    rows.appendChild(tr);
+  }
+}
+
+async function refreshPeers() {
+  peersData = await api("/api/peers");
+  const rows = document.getElementById("peer-rows");
+  rows.innerHTML = "";
+  const mkSelect = (prefix, ids) => {
+    const sel = document.createElement("select");
+    sel.multiple = true; sel.size = 5; sel.style.width = "100%"; sel.dataset.role = "lists"; sel.dataset.prefix = prefix;
+    for (const l of blocklists) {
+      const opt = document.createElement("option");
+      opt.value = l.id; opt.textContent = l.name; opt.selected = ids.includes(l.id);
+      sel.appendChild(opt);
+    }
+    return sel;
+  };
+  const mkRow = ({label, online=null, os="", user="", sub="", listIds=[], isDefault=false}) => {
+    const tr = document.createElement("tr");
+    const dot = online === null ? "" : (online ? '<span class="online">●</span> ' : '<span class="offline">○</span> ');
+    const tdName = document.createElement("td");
+    tdName.innerHTML = `<div>${dot}${esc(label)}</div><div class="muted">${esc(sub)}</div>`;
+    const tdOs = document.createElement("td"); tdOs.textContent = os || "–";
+    const tdU = document.createElement("td"); tdU.textContent = user;
+    const tdSel = document.createElement("td"); tdSel.appendChild(mkSelect(isDefault ? "def" : "p", listIds));
+    const tdBtn = document.createElement("td");
+    tdBtn.innerHTML = `<button data-act="savePolicy" data-default="${isDefault}">save</button>
+      ${isDefault ? "" : `<button data-act="resetPolicy" data-default="false">reset</button>`}`;
+    tr.append(tdName, tdOs, tdU, tdSel, tdBtn);
+    return tr;
+  };
+  const defRow = mkRow({label:"default (catch-all)", sub:"applies to clients with no explicit policy", listIds: peersData.default_list_ids, isDefault:true});
+  rows.appendChild(defRow);
+  for (const p of peersData.peers) {
+    const ips = p.ips || [];
+    const tr = mkRow({label:p.hostname, online:p.online, os:p.os, user:p.user || "", sub:ips.join(", "), listIds:p.list_ids, isDefault:false});
+    tr.dataset.ips = ips.join(",");
+    rows.appendChild(tr);
+  }
+}
+
+document.body.addEventListener("click", async (ev) => {
+  const btn = ev.target.closest("button[data-act]");
+  if (!btn) return;
+  const act = btn.dataset.act;
+  const id = btn.dataset.id;
+  try {
+    if (act === "refresh") { await api(`/api/blocklists/${id}/refresh`, { method: "POST" }); toast("refreshed"); }
+    if (act === "del") { await api(`/api/blocklists/${id}`, { method: "DELETE" }); toast("deleted"); }
+    if (act === "savePolicy" || act === "resetPolicy") {
+      const tr = btn.closest("tr");
+      const isDefault = btn.dataset.default === "true";
+      const ips = (tr.dataset.ips || "").split(",").filter(Boolean);
+      if (act === "resetPolicy") {
+        for (const ip of ips) await api(`/api/policy/${ip}`, { method: "DELETE" });
+      } else {
+        const sel = tr.querySelector("select[data-role=lists]");
+        const ids = [...sel.selectedOptions].map(o => o.value);
+        if (isDefault) {
+          await api("/api/policy", { method: "PUT", body: { blocklist_ids: ids } });
+        } else {
+          for (const ip of ips) await api(`/api/policy/${ip}`, { method: "PUT", body: { blocklist_ids: ids } });
+        }
+      }
+      toast("policy saved");
+    }
+    await refreshAll();
+  } catch (e) { toast(String(e.message || e), true); }
+});
+
+document.body.addEventListener("change", async (ev) => {
+  const cb = ev.target.closest("input[data-toggle]");
+  if (!cb) return;
+  const id = cb.dataset.id;
+  try {
+    await api(`/api/blocklists/${id}`, { method: "PUT", body: { enabled: cb.checked } });
+    toast(cb.checked ? "list enabled" : "list disabled");
+    refreshAll();
+  } catch (e) { toast(String(e.message || e), true); cb.checked = !cb.checked; }
+});
+
+document.getElementById("list-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const f = ev.target;
+  const name = f.name.value.trim();
+  const url = f.url.value.trim();
+  if (!name || !url) return;
+  try {
+    await api("/api/blocklists", { method: "POST", body: { name, url, format: f.format.value, enabled: true } });
+    f.reset();
+    toast("added");
+    refreshAll();
+  } catch (e) { toast(String(e.message || e), true); }
+});
+
+document.getElementById("save-mode").addEventListener("click", async () => {
+  const mode = document.getElementById("block-mode").value;
+  try {
+    await api("/api/settings", { method: "PUT", body: { block_mode: mode.toLowerCase() } });
+    toast("saved");
+  } catch (e) { toast(String(e.message || e), true); }
+});
+
+function esc(s) { return String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c])); }
+
+async function refreshAll() {
+  try {
+    await refreshBootstrap();
+    await refreshBlocklists();
+    await refreshPeers();
+  } catch (e) { /* 401 handled in api() */ }
+}
+refreshAll();
+setInterval(refreshAll, 30000);
+</script>
+</body>
+</html>

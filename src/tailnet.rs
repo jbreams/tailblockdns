@@ -1,0 +1,351 @@
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::str::FromStr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde::Deserialize;
+use snafu::prelude::*;
+use tokio::process::Command;
+use tokio::sync::RwLock;
+use tokio::time::interval;
+use tracing::{info, warn};
+
+use crate::model::PeerInfo;
+
+/// A periodically-refreshed snapshot of the tailnet, derived from
+/// `tailscale status --json`.
+#[derive(Debug, Default)]
+pub struct PeersSnapshot {
+    by_ip: HashMap<IpAddr, PeerInfo>,
+    by_fqdn: HashMap<String, Vec<IpAddr>>,
+    /// One entry per node (both IPv4 and IPv6 addresses are in `PeerInfo::addrs`).
+    nodes: Vec<PeerInfo>,
+    magic_suffix: Option<String>,
+    tailnet: Option<String>,
+    self_ips: Vec<IpAddr>,
+}
+
+impl PeersSnapshot {
+    /// All IPs associated with an exact tailnet hostname (lowercased, no
+    /// trailing dot).
+    pub fn addrs_for_fqdn(&self, fqdn: &str) -> Option<&[IpAddr]> {
+        self.by_fqdn.get(fqdn).map(|v| v.as_slice())
+    }
+
+    pub fn magic_suffix(&self) -> Option<&str> {
+        self.magic_suffix.as_deref()
+    }
+
+    pub fn tailnet(&self) -> Option<&str> {
+        self.tailnet.as_deref()
+    }
+
+    pub fn self_ips(&self) -> &[IpAddr] {
+        &self.self_ips
+    }
+
+    pub fn peers(&self) -> impl Iterator<Item = &PeerInfo> {
+        self.nodes.iter()
+    }
+}
+
+#[derive(Deserialize)]
+struct TailscaleStatus {
+    #[serde(rename = "Self")]
+    this: StatusNode,
+    #[serde(rename = "Peer")]
+    peers: HashMap<String, StatusNode>,
+    #[serde(rename = "MagicDNSSuffix", default)]
+    magic_dns_suffix: String,
+    #[serde(rename = "CurrentTailnet")]
+    current_tailnet: Option<CurrentTailnet>,
+    #[serde(rename = "User", default)]
+    users: HashMap<String, StatusUser>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct CurrentTailnet {
+    name: Option<String>,
+    magic_dns_suffix: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct StatusNode {
+    #[serde(rename = "HostName")]
+    host_name: String,
+    #[serde(rename = "DNSName")]
+    dns_name: String,
+    #[serde(rename = "OS")]
+    os: String,
+    #[serde(rename = "UserID")]
+    user_id: Option<u64>,
+    #[serde(rename = "Online")]
+    online: Option<bool>,
+    #[serde(rename = "TailscaleIPs")]
+    tailscale_ips: Vec<String>,
+    #[serde(rename = "Tags", default)]
+    tags: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct StatusUser {
+    #[serde(rename = "ID")]
+    id: u64,
+    #[serde(rename = "LoginName")]
+    login_name: Option<String>,
+    #[serde(rename = "DisplayName")]
+    display_name: Option<String>,
+}
+
+/// Shared accessor for the current tailnet snapshot. The polling task keeps it
+/// up to date.
+pub type SharedPeers = Arc<RwLock<PeersSnapshot>>;
+
+type Result<T, E = snafu::Whatever> = std::result::Result<T, E>;
+
+pub async fn fetch_snapshot() -> Result<PeersSnapshot> {
+    let out = Command::new("tailscale")
+        .arg("status")
+        .arg("--json")
+        .output()
+        .await
+        .whatever_context("error running tailscale status")?;
+    if !out.status.success() {
+        whatever!(
+            "tailscale status failed ({}): {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let status: TailscaleStatus = serde_json::from_slice(&out.stdout)
+        .whatever_context("error parsing json output of tailscale status")?;
+    Ok(build_snapshot(status))
+}
+
+#[allow(clippy::field_reassign_with_default)]
+fn build_snapshot(status: TailscaleStatus) -> PeersSnapshot {
+    let mut snap = PeersSnapshot::default();
+    snap.magic_suffix = status
+        .current_tailnet
+        .as_ref()
+        .and_then(|ct| ct.magic_dns_suffix.clone())
+        .filter(|s| !s.is_empty())
+        .or_else(|| normalize_fqdn(&status.magic_dns_suffix))
+        .or_else(|| {
+            status
+                .current_tailnet
+                .as_ref()
+                .and_then(|ct| ct.name.clone())
+                .and_then(|n| normalize_fqdn(&n))
+        });
+    snap.tailnet = status
+        .current_tailnet
+        .as_ref()
+        .and_then(|ct| ct.name.clone());
+    let user_names: HashMap<u64, Option<String>> = status
+        .users
+        .into_values()
+        .map(|u| (u.id, u.display_name.or(u.login_name)))
+        .collect();
+
+    let mut nodes: Vec<(StatusNode, bool)> = Vec::with_capacity(status.peers.len() + 1);
+    nodes.push((status.this, true));
+    for node in status.peers.into_values() {
+        nodes.push((node, false));
+    }
+
+    for (node, is_self) in nodes {
+        let ips: Vec<IpAddr> = node
+            .tailscale_ips
+            .iter()
+            .filter_map(|s| IpAddr::from_str(s).ok())
+            .collect();
+        let info = PeerInfo {
+            hostname: display_hostname(&node),
+            os: node.os.clone(),
+            user: node
+                .user_id
+                .and_then(|uid| user_names.get(&uid).cloned().flatten()),
+            online: node.online.unwrap_or(false),
+            addrs: ips.clone(),
+        };
+        let fqdn = normalize_fqdn(&node.dns_name).unwrap_or_else(|| info.hostname.clone());
+        for ip in &ips {
+            snap.by_ip.insert(*ip, info.clone());
+        }
+        let entry = snap.by_fqdn.entry(fqdn).or_default();
+        entry.extend(ips.iter().copied());
+        if is_self {
+            snap.self_ips = ips;
+        }
+        // Mullvad exit nodes are infrastructure, not tailnet clients, so keep
+        // them out of the per-client policy list. They remain resolvable by IP
+        // and MagicDNS name above.
+        if is_self || !is_mullvad_exit_node(&node) {
+            snap.nodes.push(info);
+        }
+    }
+    snap
+}
+
+fn is_mullvad_exit_node(node: &StatusNode) -> bool {
+    node.tags.iter().any(|t| t == "tag:mullvad-exit-node")
+        || node
+            .dns_name
+            .to_ascii_lowercase()
+            .contains(".mullvad.ts.net")
+}
+
+/// Tailscale nodes such as iOS devices report `HostName` as "localhost"; fall
+/// back to the first MagicDNS label so peers remain distinguishable.
+fn display_hostname(node: &StatusNode) -> String {
+    let generic = node.host_name.is_empty() || node.host_name.eq_ignore_ascii_case("localhost");
+    if !generic {
+        return node.host_name.clone();
+    }
+    let label = node
+        .dns_name
+        .trim()
+        .trim_end_matches('.')
+        .split('.')
+        .next()
+        .unwrap_or_default();
+    if label.is_empty() {
+        node.host_name.clone()
+    } else {
+        label.to_string()
+    }
+}
+
+fn normalize_fqdn(s: &str) -> Option<String> {
+    let s = s.trim().trim_end_matches('.').to_ascii_lowercase();
+    if s.is_empty() { None } else { Some(s) }
+}
+
+/// Spawn the polling loop that keeps `shared` up to date, one poll every
+/// `every` seconds (default 30s).
+pub async fn run_poller(shared: SharedPeers, every: Duration) {
+    refresh(&shared).await;
+    let mut tick = interval(every.max(Duration::from_secs(5)));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        refresh(&shared).await;
+    }
+}
+
+async fn refresh(shared: &SharedPeers) {
+    match fetch_snapshot().await {
+        Ok(snap) => {
+            let prev = shared.read().await.magic_suffix().map(String::from);
+            *shared.write().await = snap;
+            let now = shared.read().await.magic_suffix().map(String::from);
+            if prev != now {
+                info!(magic_dns_suffix = ?now, "tailnet poll updated");
+            }
+        }
+        Err(e) => warn!(error = %e, "tailscale status poll failed"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn sample_status() -> serde_json::Value {
+        json!({
+            "MagicDNSSuffix": "example-tailnet.ts.net.",
+            "CurrentTailnet": {
+                "Name": "alice@example.com",
+                "MagicDNSSuffix": "example-tailnet.ts.net.",
+                "MagicDNSEnabled": true
+            },
+            "Self": {
+                "HostName": "server",
+                "DNSName": "server.example-tailnet.ts.net.",
+                "OS": "linux",
+                "UserID": 1,
+                "Online": true,
+                "TailscaleIPs": ["100.101.102.103", "fd7a:115c:a1e0::1111:2222"]
+            },
+            "Peer": {
+                "nodekey:abc": {
+                    "HostName": "laptop",
+                    "DNSName": "laptop.example-tailnet.ts.net.",
+                    "OS": "iOS",
+                    "UserID": 2,
+                    "Online": false,
+                    "TailscaleIPs": ["100.104.105.106", "fd7a:115c:a1e0::3333:4444"]
+                },
+                "nodekey:mullvad": {
+                    "HostName": "us-lax-wg-402",
+                    "DNSName": "us-lax-wg-402.mullvad.ts.net.",
+                    "OS": "",
+                    "Online": true,
+                    "TailscaleIPs": ["100.75.147.32"],
+                    "Tags": ["tag:mullvad-exit-node"]
+                },
+                "nodekey:ios": {
+                    "HostName": "localhost",
+                    "DNSName": "iphone183.example-tailnet.ts.net.",
+                    "OS": "iOS",
+                    "UserID": 2,
+                    "Online": true,
+                    "TailscaleIPs": ["100.92.168.17", "fd7a:115c:a1e0::4701:a8ae"]
+                }
+            },
+            "User": {
+                "1": {"ID": 1, "LoginName": "alice@example.com"},
+                "2": {"ID": 2, "LoginName": "alice+laptop@example.com"}
+            }
+        })
+    }
+
+    #[test]
+    fn parses_status() {
+        let status: TailscaleStatus = serde_json::from_value(sample_status()).unwrap();
+        let snap = build_snapshot(status);
+        let server: IpAddr = "100.101.102.103".parse().unwrap();
+        let server_entry = snap
+            .peers()
+            .find(|p| p.addrs.contains(&server))
+            .expect("server in snapshot");
+        assert_eq!(server_entry.hostname, "server");
+        assert_eq!(server_entry.user.as_deref(), Some("alice@example.com"));
+        assert_eq!(
+            snap.addrs_for_fqdn("laptop.example-tailnet.ts.net"),
+            Some(
+                &vec![
+                    "100.104.105.106".parse::<IpAddr>().unwrap(),
+                    "fd7a:115c:a1e0::3333:4444".parse::<IpAddr>().unwrap(),
+                ][..]
+            )
+        );
+        assert_eq!(snap.magic_suffix(), Some("example-tailnet.ts.net"));
+        assert_eq!(
+            snap.self_ips(),
+            &[
+                server,
+                "fd7a:115c:a1e0::1111:2222".parse::<IpAddr>().unwrap(),
+            ]
+        );
+
+        // Mullvad exit nodes are excluded from the client list but still
+        // resolvable by their MagicDNS name.
+        assert!(snap.peers().all(|p| p.hostname != "us-lax-wg-402"));
+        assert_eq!(
+            snap.addrs_for_fqdn("us-lax-wg-402.mullvad.ts.net"),
+            Some(&vec!["100.75.147.32".parse::<IpAddr>().unwrap()][..])
+        );
+
+        // iOS reports HostName "localhost"; use the MagicDNS label instead.
+        let iphone = snap
+            .peers()
+            .find(|p| p.hostname == "iphone183")
+            .expect("iphone in snapshot");
+        assert_eq!(iphone.os, "iOS");
+    }
+}

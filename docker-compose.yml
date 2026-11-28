@@ -1,0 +1,66 @@
+name: tailblockdns
+
+services:
+  # Tailscale sidecar: owns the network namespace that the app shares, so the
+  # app can bind :53 and its web UI directly on this node's Tailscale IPs.
+  tailscale:
+    image: tailscale/tailscale:latest
+    hostname: tailblockdns
+    restart: unless-stopped
+    environment:
+      TS_AUTHKEY: ${TS_AUTHKEY:?set TS_AUTHKEY in .env (see .env.example)}
+      TS_STATE_DIR: /var/lib/tailscale
+      TS_USERSPACE: "false"
+      # Don't let this node take its own MagicDNS as the system resolver.
+      TS_ACCEPT_DNS: "false"
+      TS_EXTRA_ARGS: ${TS_EXTRA_ARGS:-}
+    volumes:
+      - tailscale-state:/var/lib/tailscale
+      - tailscale-socket:/var/run/tailscale
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    healthcheck:
+      # healthy only once the node has a Tailscale IP (i.e. is logged in)
+      test: ["CMD", "tailscale", "ip", "-4"]
+      interval: 5s
+      timeout: 5s
+      retries: 60
+      start_period: 10s
+
+  tailblockdns:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: tailblockdns:local
+    container_name: tailblockdns
+    restart: unless-stopped
+    init: true
+    network_mode: "service:tailscale"
+    depends_on:
+      tailscale:
+        condition: service_healthy
+    environment:
+      # Read the sidecar's control socket for `tailscale status --json`.
+      TS_SOCKET: /var/run/tailscale/tailscaled.sock
+      # Management token for the web UI/API (overrides web.auth_token).
+      TAILBLOCKDNS_AUTH_TOKEN: ${TAILBLOCKDNS_AUTH_TOKEN:?set TAILBLOCKDNS_AUTH_TOKEN in .env}
+      RUST_LOG: ${RUST_LOG:-info,hickory_server=warn,tailblockdns=debug}
+    volumes:
+      - tailscale-socket:/var/run/tailscale
+      # For the sidecar setup use `dns.addrs = []` (auto) so DNS binds the
+      # Tailscale IPs on :53. Copy config.toml.example -> config.toml first.
+      - type: bind
+        source: ./config.toml
+        target: /etc/tailblockdns/config.toml
+        read_only: true
+        bind:
+          create_host_path: false
+    stop_signal: SIGINT
+    stop_grace_period: 10s
+
+volumes:
+  tailscale-state:
+  tailscale-socket:
