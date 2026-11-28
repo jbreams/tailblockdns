@@ -238,7 +238,10 @@ async fn resolve_dns_addrs(
     if use_discovered {
         let ips = peers.read().await.self_ips().to_vec();
         if ips.is_empty() {
-            warn!(port, "no Tailscale IPs discovered; binding loopback until the tailnet is up");
+            warn!(
+                port,
+                "no Tailscale IPs discovered; binding loopback until the tailnet is up"
+            );
         } else {
             info!(port, "binding DNS to discovered Tailscale IPs");
         }
@@ -249,7 +252,10 @@ async fn resolve_dns_addrs(
     out.dedup();
 
     if out.is_empty() {
-        warn!(port, "no DNS listen addresses resolved; binding 127.0.0.1 only");
+        warn!(
+            port,
+            "no DNS listen addresses resolved; binding 127.0.0.1 only"
+        );
         out.push(SocketAddr::new(
             IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
             port,
@@ -327,9 +333,7 @@ fn init_tracing() {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-                tracing_subscriber::EnvFilter::new(
-                    "info,hickory_server=warn,tailblockdns=debug",
-                )
+                tracing_subscriber::EnvFilter::new("info,hickory_server=warn,tailblockdns=debug")
             }),
         )
         .init();

@@ -248,19 +248,16 @@ pub fn parse_list(content: &str, format: ListFormat) -> (ParsedList, u64) {
             ListFormat::Hosts => {
                 let mut it = line.split_whitespace();
                 let _ip = it.next();
-                it.next().and_then(parse_domain).map(|(domain, wildcard)| {
-                    (domain, wildcard, PolicyAction::NxDomain)
-                })
+                it.next()
+                    .and_then(parse_domain)
+                    .map(|(domain, wildcard)| (domain, wildcard, PolicyAction::NxDomain))
             }
             ListFormat::Rpz => parse_rpz_line(line),
             ListFormat::Adblock => parse_adblock_line(line),
             ListFormat::Auto => unreachable!("auto resolved above"),
         };
         if let Some((domain, wildcard, action)) = parsed {
-            entries
-                .entry(domain)
-                .or_default()
-                .set(wildcard, action);
+            entries.entry(domain).or_default().set(wildcard, action);
         }
     }
     let count = entries.len() as u64;
@@ -289,8 +286,8 @@ fn parse_rpz_line(line: &str) -> Option<(String, bool, PolicyAction)> {
     }
     let action = match rtype.to_ascii_uppercase().as_str() {
         "CNAME" => match target.to_ascii_lowercase().trim_end_matches('.') {
-            "" => PolicyAction::NxDomain,          // "."
-            "*" => PolicyAction::NoData,           // "*."
+            "" => PolicyAction::NxDomain, // "."
+            "*" => PolicyAction::NoData,  // "*."
             "rpz-passthru" => PolicyAction::Passthru,
             "rpz-drop" => PolicyAction::Drop,
             "rpz-tcp-only" => PolicyAction::TcpOnly,
@@ -308,14 +305,9 @@ fn parse_rpz_line(line: &str) -> Option<(String, bool, PolicyAction)> {
 
 fn is_non_qname_trigger(owner: &str) -> bool {
     let owner = owner.to_ascii_lowercase();
-    [
-        ".rpz-client-ip",
-        ".rpz-ip",
-        ".rpz-nsdname",
-        ".rpz-nsip",
-    ]
-    .iter()
-    .any(|suffix| owner.ends_with(suffix))
+    [".rpz-client-ip", ".rpz-ip", ".rpz-nsdname", ".rpz-nsip"]
+        .iter()
+        .any(|suffix| owner.ends_with(suffix))
 }
 
 /// Parse a host-anchored Adblock domain rule (`||example.com^`).
@@ -357,10 +349,7 @@ fn detect_format(content: &str) -> ListFormat {
         let mut it = line.split_whitespace();
         let first = it.next().unwrap_or_default();
         // Skip RPZ zone preamble (`$TTL`, `@ SOA ...`, `NS ...`).
-        if first.starts_with('$')
-            || first.starts_with('@')
-            || first.eq_ignore_ascii_case("NS")
-        {
+        if first.starts_with('$') || first.starts_with('@') || first.eq_ignore_ascii_case("NS") {
             continue;
         }
         if first.starts_with("||") {
@@ -460,7 +449,10 @@ pub async fn fetch_list(
     })
 }
 
-fn header_string(headers: &reqwest::header::HeaderMap, name: reqwest::header::HeaderName) -> Option<String> {
+fn header_string(
+    headers: &reqwest::header::HeaderMap,
+    name: reqwest::header::HeaderName,
+) -> Option<String> {
     headers
         .get(name)
         .and_then(|v| v.to_str().ok())
@@ -512,10 +504,7 @@ fn parse_duration(raw: &str) -> Option<Duration> {
 
 /// Per-list refresh interval: the list's hint clamped to a floor and the
 /// configured maximum.
-pub fn effective_refresh_interval(
-    hint: Option<Duration>,
-    config_interval: Duration,
-) -> Duration {
+pub fn effective_refresh_interval(hint: Option<Duration>, config_interval: Duration) -> Duration {
     let cap = config_interval.max(Duration::from_secs(1));
     let floor = Duration::from_secs(300).min(cap);
     hint.unwrap_or(cap).clamp(floor, cap)
@@ -553,10 +542,7 @@ mod tests {
         pairs
             .iter()
             .map(|(id, entries)| {
-                let map: ParsedList = entries
-                    .iter()
-                    .map(|(d, e)| (d.to_string(), *e))
-                    .collect();
+                let map: ParsedList = entries.iter().map(|(d, e)| (d.to_string(), *e)).collect();
                 (id.to_string(), Arc::new(map))
             })
             .collect()
@@ -675,14 +661,8 @@ mod tests {
     fn case_and_trailing_dot_normalized() {
         let lists = single("a", &[("example.com", pe(nx(), None))]);
         let trie = BlocklistsTrie::build(&lists);
-        assert_eq!(
-            trie.match_action("example.com", &["a".to_string()]),
-            nx()
-        );
-        assert_eq!(
-            trie.match_action("ExAmPlE.COM.", &["a".to_string()]),
-            nx()
-        );
+        assert_eq!(trie.match_action("example.com", &["a".to_string()]), nx());
+        assert_eq!(trie.match_action("ExAmPlE.COM.", &["a".to_string()]), nx());
     }
 
     #[test]
@@ -763,10 +743,19 @@ v4.example A 192.0.2.1
             entries["block.example"],
             pe(Some(PolicyAction::NxDomain), Some(PolicyAction::NxDomain))
         );
-        assert_eq!(entries["nodata.example"], pe(Some(PolicyAction::NoData), None));
-        assert_eq!(entries["ok.example"], pe(Some(PolicyAction::Passthru), None));
+        assert_eq!(
+            entries["nodata.example"],
+            pe(Some(PolicyAction::NoData), None)
+        );
+        assert_eq!(
+            entries["ok.example"],
+            pe(Some(PolicyAction::Passthru), None)
+        );
         assert_eq!(entries["drop.example"], pe(Some(PolicyAction::Drop), None));
-        assert_eq!(entries["tcp.example"], pe(Some(PolicyAction::TcpOnly), None));
+        assert_eq!(
+            entries["tcp.example"],
+            pe(Some(PolicyAction::TcpOnly), None)
+        );
         // Local Data is treated as a block.
         assert_eq!(entries["garden.example"], pe(nx(), None));
         assert_eq!(entries["v4.example"], pe(nx(), None));

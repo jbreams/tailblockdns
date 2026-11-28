@@ -145,8 +145,7 @@ impl AppState {
             Some(existing) => *existing = bl.clone(),
             None => lists.push(bl.clone()),
         }
-        self.lists_state
-            .store(Arc::new(current.with_lists(lists)));
+        self.lists_state.store(Arc::new(current.with_lists(lists)));
     }
 
     // Updates the list state by removing a block list. This will atomically swap out all the list
@@ -195,10 +194,7 @@ impl AppState {
 }
 
 /// Build the recursive (caching, DoH) upstream resolver.
-pub fn build_resolver(
-    upstream: Upstream,
-    timeout: std::time::Duration,
-) -> Result<TokioResolver> {
+pub fn build_resolver(upstream: Upstream, timeout: std::time::Duration) -> Result<TokioResolver> {
     let servers = match upstream {
         Upstream::Cloudflare => hickory_resolver::config::CLOUDFLARE,
         Upstream::Quad9 => hickory_resolver::config::QUAD9,

@@ -70,12 +70,8 @@ impl RequestHandler for DnsHandler {
                         }
                         BlockMode::Sinkhole => {
                             let Ok(name) = fqdn_as_name(fqdn) else {
-                                return send_error(
-                                    request,
-                                    ResponseCode::FormErr,
-                                    response_handle,
-                                )
-                                .await;
+                                return send_error(request, ResponseCode::FormErr, response_handle)
+                                    .await;
                             };
                             let rdata = if src.is_ipv6() {
                                 RData::AAAA(std::net::Ipv6Addr::UNSPECIFIED.into())

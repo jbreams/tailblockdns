@@ -383,10 +383,7 @@ async fn api_refresh_blocklist(
                 axum::Json(serde_json::json!({ "ok": true, "entry_count": count })),
             ))
         }
-        Err(e) => Err((
-            StatusCode::BAD_GATEWAY,
-            format!("fetch failed: {e}"),
-        )),
+        Err(e) => Err((StatusCode::BAD_GATEWAY, format!("fetch failed: {e}"))),
     }
 }
 
