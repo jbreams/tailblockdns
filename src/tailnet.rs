@@ -106,7 +106,15 @@ pub type SharedPeers = Arc<RwLock<PeersSnapshot>>;
 type Result<T, E = snafu::Whatever> = std::result::Result<T, E>;
 
 pub async fn fetch_snapshot() -> Result<PeersSnapshot> {
-    let out = Command::new("tailscale")
+    let mut cmd = Command::new("tailscale");
+    // The CLI ignores TS_SOCKET on its own, so pass it explicitly when set.
+    if let Some(socket) = std::env::var_os("TS_SOCKET") {
+        let socket = socket.to_string_lossy();
+        if !socket.is_empty() {
+            cmd.arg(format!("--socket={socket}"));
+        }
+    }
+    let out = cmd
         .arg("status")
         .arg("--json")
         .output()
@@ -114,14 +122,35 @@ pub async fn fetch_snapshot() -> Result<PeersSnapshot> {
         .whatever_context("error running tailscale status")?;
     if !out.status.success() {
         whatever!(
-            "tailscale status failed ({}): {}",
+            "tailscale status failed ({}); stdout: {}; stderr: {}",
             out.status,
-            String::from_utf8_lossy(&out.stderr)
+            output_preview(&out.stdout),
+            output_preview(&out.stderr)
         );
     }
-    let status: TailscaleStatus = serde_json::from_slice(&out.stdout)
-        .whatever_context("error parsing json output of tailscale status")?;
+    let status: TailscaleStatus = match serde_json::from_slice(&out.stdout) {
+        Ok(status) => status,
+        Err(e) => {
+            whatever!(
+                "error parsing tailscale status json: {e}; stdout: {}",
+                output_preview(&out.stdout)
+            )
+        }
+    };
     Ok(build_snapshot(status))
+}
+
+/// Trim captured command output for an error message, bounding its length.
+fn output_preview(bytes: &[u8]) -> String {
+    const LIMIT: usize = 4096;
+    let text = String::from_utf8_lossy(bytes);
+    let text = text.trim();
+    if text.chars().count() <= LIMIT {
+        text.to_string()
+    } else {
+        let start: String = text.chars().take(LIMIT).collect();
+        format!("{start}… (truncated, {} chars)", text.chars().count())
+    }
 }
 
 #[allow(clippy::field_reassign_with_default)]
@@ -347,5 +376,14 @@ mod tests {
             .find(|p| p.hostname == "iphone183")
             .expect("iphone in snapshot");
         assert_eq!(iphone.os, "iOS");
+    }
+
+    #[test]
+    fn previews_command_output() {
+        assert_eq!(output_preview(b"  no daemon  \n"), "no daemon");
+        let long = "a".repeat(5000);
+        let preview = output_preview(long.as_bytes());
+        assert!(preview.contains("truncated"));
+        assert!(preview.chars().count() < long.len());
     }
 }

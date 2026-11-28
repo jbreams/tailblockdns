@@ -14,6 +14,9 @@ services:
       # Don't let this node take its own MagicDNS as the system resolver.
       TS_ACCEPT_DNS: "false"
       TS_EXTRA_ARGS: ${TS_EXTRA_ARGS:-}
+      # Shared with the app via the tailscale-socket volume. Using a non-default
+      # name avoids the containerboot symlink-to-/tmp pitfall.
+      TS_SOCKET: /var/run/tailscale/api.sock
     volumes:
       - tailscale-state:/var/lib/tailscale
       - tailscale-socket:/var/run/tailscale
@@ -24,7 +27,7 @@ services:
       - /dev/net/tun:/dev/net/tun
     healthcheck:
       # healthy only once the node has a Tailscale IP (i.e. is logged in)
-      test: ["CMD", "tailscale", "ip", "-4"]
+      test: ["CMD", "tailscale", "--socket=/var/run/tailscale/api.sock", "ip", "-4"]
       interval: 5s
       timeout: 5s
       retries: 60
@@ -43,15 +46,15 @@ services:
       tailscale:
         condition: service_healthy
     environment:
-      # Read the sidecar's control socket for `tailscale status --json`.
-      TS_SOCKET: /var/run/tailscale/tailscaled.sock
+      # The app passes this to `tailscale --socket=...` for `status --json`.
+      TS_SOCKET: /var/run/tailscale/api.sock
       # Management token for the web UI/API (overrides web.auth_token).
       TAILBLOCKDNS_AUTH_TOKEN: ${TAILBLOCKDNS_AUTH_TOKEN:?set TAILBLOCKDNS_AUTH_TOKEN in .env}
       RUST_LOG: ${RUST_LOG:-info,hickory_server=warn,tailblockdns=debug}
     volumes:
       - tailscale-socket:/var/run/tailscale
-      # For the sidecar setup use `dns.addrs = []` (auto) so DNS binds the
-      # Tailscale IPs on :53. Copy config.toml.example -> config.toml first.
+      # For the sidecar setup keep `dns.addrs = []` so DNS binds the Tailscale
+      # IPs on :53. Copy config.toml.example -> config.toml first.
       - type: bind
         source: ./config.toml
         target: /etc/tailblockdns/config.toml

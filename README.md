@@ -73,7 +73,9 @@ Open the UI at `http://<node-ip>:8477`.
 Notes:
 
 - The app runs `tailscale status --json`; the image includes the `tailscale`
-  CLI and talks to the sidecar over the shared `tailscale-socket` volume.
+  CLI and talks to the sidecar over the shared `tailscale-socket` volume. Both
+  containers use `TS_SOCKET=/var/run/tailscale/api.sock`; the app passes it as
+  `tailscale --socket=...` (the CLI does not read `TS_SOCKET` itself).
 - Keep `dns.addrs = []` in Docker, otherwise DNS binds loopback inside
   the sidecar namespace and tailnet clients cannot reach it. The port comes
   from `dns.port` (default `53`).

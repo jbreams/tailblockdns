@@ -10,10 +10,6 @@ RUN apt-get update \
 
 # Cache dependencies separately from the application sources.
 COPY Cargo.toml Cargo.lock ./
-RUN mkdir -p src \
-    && echo 'fn main() {}' > src/main.rs \
-    && cargo build --release --locked
-
 COPY src ./src
 COPY ui ./ui
 RUN cargo build --release --locked
@@ -31,7 +27,6 @@ RUN apt-get update \
 # `tailscale` talks to the sidecar's tailscaled over TS_SOCKET.
 COPY --from=tailscale /usr/local/bin/tailscale /usr/local/bin/tailscale
 COPY --from=builder /build/target/release/tailblockdns /usr/local/bin/tailblockdns
-COPY config.toml.example /etc/tailblockdns/config.toml.example
 
 ENTRYPOINT ["/usr/local/bin/tailblockdns"]
 CMD ["/etc/tailblockdns/config.toml"]
