@@ -19,6 +19,8 @@ use crate::model::PeerInfo;
 pub struct PeersSnapshot {
     by_ip: HashMap<IpAddr, PeerInfo>,
     by_fqdn: HashMap<String, Vec<IpAddr>>,
+    /// Short hostname (first MagicDNS label) -> addresses.
+    by_short: HashMap<String, Vec<IpAddr>>,
     /// One entry per node (both IPv4 and IPv6 addresses are in `PeerInfo::addrs`).
     nodes: Vec<PeerInfo>,
     magic_suffix: Option<String>,
@@ -27,10 +29,27 @@ pub struct PeersSnapshot {
 }
 
 impl PeersSnapshot {
-    /// All IPs associated with an exact tailnet hostname (lowercased, no
-    /// trailing dot).
-    pub fn addrs_for_fqdn(&self, fqdn: &str) -> Option<&[IpAddr]> {
-        self.by_fqdn.get(fqdn).map(|v| v.as_slice())
+    /// Resolve a peer by MagicDNS name, short hostname, or `<hostname>.local`.
+    pub fn addrs_for_name(&self, name: &str) -> Option<&[IpAddr]> {
+        let name = name.trim_end_matches('.').to_ascii_lowercase();
+        if name.is_empty() {
+            return None;
+        }
+        if let Some(addrs) = self.by_fqdn.get(&name) {
+            return Some(addrs);
+        }
+        if let Some(rest) = name.strip_suffix(".local") {
+            if let Some(addrs) = self.by_fqdn.get(rest) {
+                return Some(addrs);
+            }
+            if !rest.contains('.') {
+                return self.by_short.get(rest).map(Vec::as_slice);
+            }
+        }
+        if !name.contains('.') {
+            return self.by_short.get(&name).map(Vec::as_slice);
+        }
+        None
     }
 
     pub fn magic_suffix(&self) -> Option<&str> {
@@ -201,11 +220,22 @@ fn build_snapshot(status: TailscaleStatus) -> PeersSnapshot {
             addrs: ips.clone(),
         };
         let fqdn = normalize_fqdn(&node.dns_name).unwrap_or_else(|| info.hostname.clone());
+        let short = fqdn
+            .split('.')
+            .next()
+            .filter(|label| !label.is_empty())
+            .map(str::to_string);
         for ip in &ips {
             snap.by_ip.insert(*ip, info.clone());
         }
         let entry = snap.by_fqdn.entry(fqdn).or_default();
         entry.extend(ips.iter().copied());
+        if let Some(short) = short {
+            snap.by_short
+                .entry(short)
+                .or_default()
+                .extend(ips.iter().copied());
+        }
         if is_self {
             snap.self_ips = ips;
         }
@@ -345,7 +375,7 @@ mod tests {
         assert_eq!(server_entry.hostname, "server");
         assert_eq!(server_entry.user.as_deref(), Some("alice@example.com"));
         assert_eq!(
-            snap.addrs_for_fqdn("laptop.example-tailnet.ts.net"),
+            snap.addrs_for_name("laptop.example-tailnet.ts.net"),
             Some(
                 &vec![
                     "100.104.105.106".parse::<IpAddr>().unwrap(),
@@ -366,7 +396,7 @@ mod tests {
         // resolvable by their MagicDNS name.
         assert!(snap.peers().all(|p| p.hostname != "us-lax-wg-402"));
         assert_eq!(
-            snap.addrs_for_fqdn("us-lax-wg-402.mullvad.ts.net"),
+            snap.addrs_for_name("us-lax-wg-402.mullvad.ts.net"),
             Some(&vec!["100.75.147.32".parse::<IpAddr>().unwrap()][..])
         );
 
@@ -376,6 +406,14 @@ mod tests {
             .find(|p| p.hostname == "iphone183")
             .expect("iphone in snapshot");
         assert_eq!(iphone.os, "iOS");
+
+        // Short and .local names resolve to the same peer as the FQDN.
+        let iphone_fqdn = snap.addrs_for_name("iphone183.example-tailnet.ts.net");
+        assert!(iphone_fqdn.is_some());
+        assert_eq!(snap.addrs_for_name("iphone183"), iphone_fqdn);
+        assert_eq!(snap.addrs_for_name("iphone183.local"), iphone_fqdn);
+        assert_eq!(snap.addrs_for_name("IPHONE183."), iphone_fqdn);
+        assert!(snap.addrs_for_name("unknown-host").is_none());
     }
 
     #[test]

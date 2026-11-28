@@ -144,7 +144,7 @@ impl DnsHandler {
     /// name. Returns `None` to fall through to normal processing.
     fn maybe_local(&self, fqdn: &str, qtype: RecordType) -> Option<Action> {
         let peers = self.state.peers.try_read().ok()?;
-        let addrs = peers.addrs_for_fqdn(fqdn)?;
+        let addrs = peers.addrs_for_name(fqdn)?;
         if addrs.is_empty() {
             return Some(Action::NoData);
         }

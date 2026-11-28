@@ -10,8 +10,10 @@ and every client resolves through it:
 - **Encrypted upstream** — every non-blocked query is sent over **DNS-over-HTTPS**
   to Cloudflare 1.1.1.1 or Quad9, and answers are cached with TTL/negative
   caching.
-- **MagicDNS without a loop** — `*.ts.net` names are answered directly from the
-  live `tailscale status` peer map, so the node never recurses into itself.
+- **MagicDNS without a loop** — `*.ts.net` names, short hostnames, and
+  `<hostname>.local` are answered directly from the live `tailscale status`
+  peer map, so the node never recurses into itself (and MagicDNS can be
+  disabled if you need all queries to hit per-client policies).
 - **In-memory state** — blocklist config and per-client policies live in
   memory and start fresh on every boot. Enabled lists are re-fetched on startup
   and periodically, so blocking behavior recovers automatically; list/policy
@@ -160,8 +162,9 @@ RUST_LOG=info,hickory_server=warn,tailblockdns=trace ./target/release/tailblockd
 
 1. In the Tailscale admin console → **DNS** → **Custom nameservers**, add this
    node's Tailscale IP (e.g. `100.101.102.103`).
-2. Keep **MagicDNS** enabled, and make sure **"Override local DNS"** (the
-   option that makes all clients use these nameservers) is on.
+2. Make sure **"Override local DNS"** (the option that makes all clients use
+   these nameservers) is on. MagicDNS is optional: keep it on, or turn it off
+   and let tailblockdns answer `*.ts.net` and short peer names itself.
 3. Restart/interpolate the other machines so they pick up the new resolver.
 
 Now every client's DNS goes through tailblockdns. Each client still gets its
@@ -189,4 +192,15 @@ Changes apply immediately — no restart.
 dig @<node-ip> example.com          # NXDOMAIN if blocked
 dig @<node-ip> example.org          # forwarded over DoH, cached
 dig @<node-ip> <hostname>.ts.net    # answered from the live peer map
+dig @<node-ip> <hostname>           # short peer name
+dig @<node-ip> <hostname>.local     # short peer name with .local
 ```
+
+### Name resolution notes
+
+- Short names use each node's first MagicDNS label (e.g. `iphone183` for
+  `iphone183.tailnet.ts.net`). If two peers share a short name, their addresses
+  are merged.
+- `<hostname>.local` is answered by tailblockdns, but some operating systems
+  (notably macOS) resolve `.local` via mDNS before DNS, so those queries may
+  never reach it.
